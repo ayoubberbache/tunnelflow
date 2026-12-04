@@ -1,0 +1,10 @@
+FROM eclipse-temurin:21-jdk-alpine AS build
+WORKDIR /app
+COPY backend/src ./backend/src
+RUN mkdir -p backend/out && find backend/src -name "*.java" > sources.txt && javac --release 21 -d backend/out @sources.txt
+
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+COPY --from=build /app/backend/out ./out
+EXPOSE 80 443 7000
+ENTRYPOINT ["java", "-cp", "out", "dev.tunnel.edge.EdgeServer", "--http-port", "80", "--https-port", "443", "--control-port", "7000"]

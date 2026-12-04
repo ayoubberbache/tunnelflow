@@ -1,0 +1,31 @@
+services:
+  edge:
+    build:
+      context: .
+      dockerfile: Dockerfile.edge
+    environment:
+      EDGE_DOMAIN: yourdomain.dev
+      TUNNEL_JWT_SECRET: dev-super-secret-change-in-prod
+      TUNNEL_API_KEY: dev-api-key-123
+    ports:
+      - "8080:80"
+      - "8443:443"
+      - "7000:7000"
+
+  demo-app:
+    image: hashicorp/http-echo:1.0
+    command: ["-listen=:3000", "-text={\"ok\":true,\"service\":\"local-demo\"}"]
+    ports:
+      - "3000:3000"
+
+  k6:
+    image: grafana/k6:latest
+    profiles: ["bench"]
+    volumes:
+      - ./benchmarks:/scripts
+    command: ["run", "/scripts/load-test.js"]
+    environment:
+      TARGET_URL: http://edge:80
+      TUNNEL_SUBDOMAIN: api-demo
+    depends_on:
+      - edge

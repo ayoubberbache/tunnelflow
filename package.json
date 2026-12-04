@@ -1,0 +1,10 @@
+{
+  "name": "tunnelflow",
+  "version": "1.0.0",
+  "description": "Self-hosted reverse tunneling engine and live HTTP traffic inspector",
+  "type": "module",
+  "bin": {
+    "tunnelflow": "./bin/tunnelflow.mjs",
+    "tunnel": "./bin/tunnelflow.mjs"
+  }
+}
