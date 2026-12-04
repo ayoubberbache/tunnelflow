@@ -1,6 +1,5 @@
 package dev.tunnel.agent;
 
-import com.sun.net.httpserver.HttpServer;
 import dev.tunnel.edge.EdgeServer;
 import dev.tunnel.protocol.Frame;
 import dev.tunnel.protocol.FrameCodec;
@@ -8,40 +7,43 @@ import dev.tunnel.protocol.FrameType;
 import dev.tunnel.protocol.MuxSession;
 import dev.tunnel.security.JwtAuth;
 import dev.tunnel.security.TlsContextFactory;
-import dev.tunnel.security.TokenBucketLimiter;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Local CLI Agent:
- *   tunnel start --port 3000 --subdomain api-demo [--edge-host localhost] [--edge-port 7000]
+ * TunnelFlow Local CLI Agent (Pure Headless Service):
+ *   tunnel start --port 3000 --subdomain api-demo [--edge-host ...] [--edge-port ...]
+ *   tunnel edge  [--http-port 8080] [--https-port 8443] [--control-port 7000]
+ *   tunnel token [--subject dev-laptop] [--ttl 86400]
  *
  * Maintains a single persistent TLS 1.3 multiplexed connection to the Edge Server,
- * automatically reconnects with exponential backoff, demultiplexes virtual streams to localhost:<port>,
- * and feeds a non-blocking HTTP Traffic Tap to the local WebSocket Inspector (:4040).
+ * automatically reconnects with exponential backoff, and demultiplexes concurrent
+ * virtual streams to the local target service on Java 21 Virtual Threads.
  */
 public final class TunnelAgent implements AutoCloseable {
+    private static final int IO_CHUNK = 32 * 1024;
+
     private final String edgeHost;
     private final int edgePort;
+    private final String localHost;
     private final int localPort;
     private final String subdomain;
     private final String token;
     private final boolean insecureTls;
-    private final TrafficStore trafficStore = new TrafficStore(500);
-    private final InspectorServer inspectorServer;
+    private final boolean verboseLog;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final AtomicLong handledStreams = new AtomicLong(0);
 
     private volatile boolean running = true;
     private volatile boolean connected = false;
@@ -54,34 +56,39 @@ public final class TunnelAgent implements AutoCloseable {
             int localPort,
             String subdomain,
             String token,
-            int inspectorPort,
-            Path webRoot,
             boolean insecureTls
+    ) {
+        this(edgeHost, edgePort, "127.0.0.1", localPort, subdomain, token, insecureTls, false);
+    }
+
+    public TunnelAgent(
+            String edgeHost,
+            int edgePort,
+            String localHost,
+            int localPort,
+            String subdomain,
+            String token,
+            boolean insecureTls,
+            boolean verboseLog
     ) {
         this.edgeHost = edgeHost;
         this.edgePort = edgePort;
+        this.localHost = localHost;
         this.localPort = localPort;
         this.subdomain = subdomain;
         this.token = token;
         this.insecureTls = insecureTls;
-        this.inspectorServer = new InspectorServer(
-                inspectorPort,
-                localPort,
-                trafficStore,
-                webRoot,
-                this::buildStatusJson
-        );
+        this.verboseLog = verboseLog;
     }
 
-    public void start() throws IOException {
-        inspectorServer.start();
+    public void start() {
         executor.submit(this::connectionLoop);
     }
 
-    public int inspectorPort() { return inspectorServer.port(); }
     public boolean isConnected() { return connected; }
     public String publicUrl() { return publicUrl; }
-    public TrafficStore trafficStore() { return trafficStore; }
+    public long handledStreams() { return handledStreams.get(); }
+    public MuxSession activeSession() { return activeSession; }
 
     private void connectionLoop() {
         long backoffMs = 500;
@@ -90,7 +97,7 @@ public final class TunnelAgent implements AutoCloseable {
         while (running) {
             try {
                 connectOnce();
-                backoffMs = 500; // reset on clean disconnect after active session
+                backoffMs = 500;
             } catch (Exception e) {
                 connected = false;
                 if (!running) break;
@@ -110,6 +117,8 @@ public final class TunnelAgent implements AutoCloseable {
         SSLContext sslCtx = TlsContextFactory.createClientContext(insecureTls);
         SSLSocket socket = (SSLSocket) sslCtx.getSocketFactory().createSocket(edgeHost, edgePort);
         socket.setEnabledProtocols(new String[]{"TLSv1.3"});
+        socket.setTcpNoDelay(true);
+        socket.setKeepAlive(true);
         socket.startHandshake();
 
         FrameCodec codec = new FrameCodec(socket.getInputStream(), socket.getOutputStream());
@@ -124,7 +133,7 @@ public final class TunnelAgent implements AutoCloseable {
 
         publicUrl = resp.payloadAsText();
         connected = true;
-        System.out.printf("[Agent] Tunnel online! %s -> http://127.0.0.1:%d%n", publicUrl, localPort);
+        System.out.printf("[Agent] Tunnel online: %s -> %s:%d (TLS 1.3)%n", publicUrl, localHost, localPort);
 
         CountDownLatch closedLatch = new CountDownLatch(1);
         MuxSession session = new MuxSession(socket, true, this::handleStream);
@@ -138,8 +147,10 @@ public final class TunnelAgent implements AutoCloseable {
     }
 
     private void handleStream(MuxSession.MuxStream stream) {
-        HttpTrafficTap tap = new HttpTrafficTap(stream.id(), false);
-        try (stream; Socket localSocket = new Socket("127.0.0.1", localPort)) {
+        long startNs = System.nanoTime();
+        long txBytes = 0;
+        try (stream; Socket localSocket = new Socket(localHost, localPort)) {
+            localSocket.setTcpNoDelay(true);
             InputStream localIn = localSocket.getInputStream();
             OutputStream localOut = localSocket.getOutputStream();
 
@@ -147,64 +158,40 @@ public final class TunnelAgent implements AutoCloseable {
                 try {
                     byte[] chunk;
                     while ((chunk = stream.readChunk()) != null) {
-                        tap.recordRequestBytes(chunk, 0, chunk.length);
                         localOut.write(chunk);
                         localOut.flush();
                     }
                     localSocket.shutdownOutput();
-                } catch (IOException ignored) {}
+                } catch (IOException ignored) {
+                }
             });
 
-            byte[] buf = new byte[16 * 1024];
+            byte[] buf = new byte[IO_CHUNK];
             try {
                 int n;
                 while ((n = localIn.read(buf)) != -1) {
-                    tap.recordResponseBytes(buf, 0, n);
                     stream.write(buf, 0, n);
-                    TrafficStore.TrafficEntry completed = tap.tryEmitCompleted();
-                    if (completed != null) {
-                        trafficStore.add(completed);
-                    }
+                    txBytes += n;
                 }
             } catch (IOException ignored) {
             } finally {
                 toLocal.cancel(true);
             }
+            handledStreams.incrementAndGet();
+            if (verboseLog) {
+                double ms = (System.nanoTime() - startNs) / 1_000_000.0;
+                System.out.printf("[Stream #%d] closed (%d bytes, %.2f ms)%n", stream.id(), txBytes, ms);
+            }
         } catch (IOException e) {
-            // Local service unreachable
             try {
-                String errBody = "{\"error\":\"Local service unreachable on 127.0.0.1:" + localPort + "\"}";
+                String errBody = "{\"error\":\"Local service unreachable on " + localHost + ":" + localPort + "\"}";
                 String errResp = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: "
                         + errBody.length() + "\r\nConnection: close\r\n\r\n" + errBody;
-                byte[] bytes = errResp.getBytes();
-                tap.recordResponseBytes(bytes, 0, bytes.length);
+                byte[] bytes = errResp.getBytes(StandardCharsets.UTF_8);
                 stream.write(bytes, 0, bytes.length);
-            } catch (IOException ignored) {}
-        } finally {
-            TrafficStore.TrafficEntry pending = tap.finalizeIfPending();
-            if (pending != null) {
-                trafficStore.add(pending);
+            } catch (IOException ignored) {
             }
         }
-    }
-
-    private String buildStatusJson() {
-        MuxSession s = activeSession;
-        double rtt = s != null ? Math.round(s.rttMillis() * 100.0) / 100.0 : 0.0;
-        int streams = s != null ? s.activeStreamCount() : 0;
-        long bytesIn = s != null ? s.bytesIn() : 0;
-        long bytesOut = s != null ? s.bytesOut() : 0;
-        return "{"
-                + "\"connected\":" + connected + ","
-                + "\"subdomain\":\"" + TrafficStore.esc(subdomain) + "\","
-                + "\"publicUrl\":\"" + TrafficStore.esc(publicUrl) + "\","
-                + "\"localTarget\":\"http://127.0.0.1:" + localPort + "\","
-                + "\"edgeServer\":\"" + TrafficStore.esc(edgeHost + ":" + edgePort) + "\","
-                + "\"rttMs\":" + rtt + ","
-                + "\"activeStreams\":" + streams + ","
-                + "\"bytesIn\":" + bytesIn + ","
-                + "\"bytesOut\":" + bytesOut
-                + "}";
     }
 
     @Override
@@ -212,7 +199,6 @@ public final class TunnelAgent implements AutoCloseable {
         running = false;
         connected = false;
         if (activeSession != null) activeSession.close();
-        inspectorServer.close();
         executor.shutdownNow();
     }
 
@@ -229,92 +215,48 @@ public final class TunnelAgent implements AutoCloseable {
             System.out.println(new JwtAuth(secret, Set.of()).issueToken(subject, ttl));
             return;
         }
-        if ("demo".equals(cmd)) {
-            runDemo(args);
+        if ("edge".equals(cmd)) {
+            String[] edgeArgs = new String[args.length - 1];
+            System.arraycopy(args, 1, edgeArgs, 0, edgeArgs.length);
+            EdgeServer.main(edgeArgs);
             return;
         }
         if (!"start".equals(cmd)) {
             printUsage();
             return;
         }
+
+        String localHost = strArg(args, "--local-host", "127.0.0.1");
         int localPort = intArg(args, "--port", 3000);
-        String subdomain = strArg(args, "--subdomain", "api-demo");
+        String subdomain = strArg(args, "--subdomain", "app");
         String edgeHost = strArg(args, "--edge-host", "127.0.0.1");
         int edgePort = intArg(args, "--edge-port", 7000);
         String token = strArg(args, "--token", "dev-api-key-123");
-        int inspectorPort = intArg(args, "--inspector-port", 4040);
-        Path webRoot = Path.of(strArg(args, "--web-root", "frontend/dist"));
-        boolean insecureTls = hasFlag(args, "--insecure-tls") || "127.0.0.1".equals(edgeHost) || "localhost".equals(edgeHost);
+        boolean verboseLog = hasFlag(args, "--log");
+        boolean insecureTls = hasFlag(args, "--insecure-tls")
+                || "127.0.0.1".equals(edgeHost)
+                || "localhost".equals(edgeHost);
 
-        TunnelAgent agent = new TunnelAgent(edgeHost, edgePort, localPort, subdomain, token, inspectorPort, webRoot, insecureTls);
+        TunnelAgent agent = new TunnelAgent(edgeHost, edgePort, localHost, localPort, subdomain, token, insecureTls, verboseLog);
         agent.start();
 
         Runtime.getRuntime().addShutdownHook(new Thread(agent::close));
         Thread.currentThread().join();
     }
 
-    private static void runDemo(String[] args) throws Exception {
-        int localPort = intArg(args, "--port", 3000);
-        int httpPort = intArg(args, "--http-port", 8080);
-        int httpsPort = intArg(args, "--https-port", 8443);
-        int controlPort = intArg(args, "--control-port", 7000);
-        int inspectorPort = intArg(args, "--inspector-port", 4040);
-        String subdomain = strArg(args, "--subdomain", "api-demo");
-
-        HttpServer demoApp = HttpServer.create(new InetSocketAddress("127.0.0.1", localPort), 0);
-        demoApp.createContext("/", exchange -> {
-            byte[] reqBody = exchange.getRequestBody().readAllBytes();
-            String json = "{"
-                    + "\"service\":\"TunnelFlow Demo API\","
-                    + "\"method\":\"" + TrafficStore.esc(exchange.getRequestMethod()) + "\","
-                    + "\"path\":\"" + TrafficStore.esc(exchange.getRequestURI().toString()) + "\","
-                    + "\"body\":\"" + TrafficStore.esc(new String(reqBody, StandardCharsets.UTF_8)) + "\","
-                    + "\"timestamp\":\"" + java.time.Instant.now() + "\""
-                    + "}\n";
-            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().set("Content-Type", "application/json");
-            exchange.sendResponseHeaders(200, bytes.length);
-            exchange.getResponseBody().write(bytes);
-            exchange.close();
-        });
-        demoApp.start();
-        System.out.printf("[DemoApp] Sample JSON API listening on http://127.0.0.1:%d%n", localPort);
-
-        JwtAuth auth = new JwtAuth("dev-super-secret-change-in-prod", Set.of("dev-api-key-123"));
-        String jwt = auth.issueToken("demo-laptop", 86400);
-        EdgeServer edge = new EdgeServer(
-                httpPort, httpsPort, controlPort, "yourdomain.dev",
-                auth, new TokenBucketLimiter(100, 50),
-                Path.of("certs/edge-keystore.p12"), "tunnel-dev-keystore"
-        );
-        edge.start();
-
-        TunnelAgent agent = new TunnelAgent(
-                "127.0.0.1", controlPort, localPort, subdomain,
-                jwt, inspectorPort, Path.of("frontend/dist"), true
-        );
-        agent.start();
-
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            agent.close();
-            edge.close();
-            demoApp.stop(0);
-        }));
-        Thread.currentThread().join();
-    }
-
     private static void printUsage() {
+        System.out.println("TunnelFlow CLI Service");
         System.out.println("Usage:");
         System.out.println("  tunnel start --port <localPort> --subdomain <name> [options]");
-        System.out.println("  tunnel demo  [--port 3000] [--inspector-port 4040]");
-        System.out.println("  tunnel token [--subject dev-laptop] [--ttl 86400]");
-        System.out.println("Options:");
-        System.out.println("  --edge-host <host>       Edge relay host (default: 127.0.0.1)");
-        System.out.println("  --edge-port <port>       Edge control port (default: 7000)");
-        System.out.println("  --token <jwt|api-key>    Auth token (default: dev-api-key-123)");
-        System.out.println("  --inspector-port <port>  Local inspector UI port (default: 4040)");
-        System.out.println("  --web-root <dir>         Built React UI directory (default: frontend/dist)");
-        System.out.println("  --insecure-tls           Trust self-signed Edge TLS certs (dev mode)");
+        System.out.println("  tunnel edge  [--http-port 8080] [--https-port 8443] [--control-port 7000] [options]");
+        System.out.println("  tunnel token [--subject dev-laptop] [--ttl 86400] [--secret <secret>]");
+        System.out.println("Agent Options:");
+        System.out.println("  --local-host <host>   Local target host (default: 127.0.0.1)");
+        System.out.println("  --edge-host <host>    Edge relay host (default: 127.0.0.1)");
+        System.out.println("  --edge-port <port>    Edge control port (default: 7000)");
+        System.out.println("  --token <jwt|api-key> Auth token (default: dev-api-key-123)");
+        System.out.println("  --log                 Log closed stream metrics to stdout");
+        System.out.println("  --insecure-tls        Trust self-signed Edge TLS certs");
     }
 
     private static boolean hasFlag(String[] args, String flag) {

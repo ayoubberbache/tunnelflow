@@ -1,7 +1,6 @@
 package dev.tunnel.test;
 
 import com.sun.net.httpserver.HttpServer;
-import dev.tunnel.agent.TrafficStore;
 import dev.tunnel.agent.TunnelAgent;
 import dev.tunnel.edge.EdgeServer;
 import dev.tunnel.protocol.Frame;
@@ -29,14 +28,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 /**
- * Self-contained unit + full end-to-end integration test suite.
+ * Self-contained unit + full end-to-end integration test suite for the CLI Tunnel Engine.
  */
 public final class ProtocolAndE2ETest {
     public static void main(String[] args) throws Exception {
         testFrameCodec();
         testJwtAuth();
         testTokenBucket();
-        testEndToEndTunnelAndReplay();
+        testEndToEndTunnelAndConcurrency();
         System.out.println("ALL TESTS PASSED!");
     }
 
@@ -45,7 +44,7 @@ public final class ProtocolAndE2ETest {
         FrameCodec writer = new FrameCodec(new ByteArrayInputStream(new byte[0]), baos);
         writer.writeFrame(new Frame(42, FrameType.OPEN, Frame.EMPTY_PAYLOAD));
         writer.writeFrame(Frame.ofText(42, FrameType.DATA, "hello-mux"));
-        writer.writeFrame(Frame.windowUpdate(42, 16384));
+        writer.writeFrame(Frame.windowUpdate(42, 32768));
         writer.writeFrame(Frame.ping(123456789L));
 
         FrameCodec reader = new FrameCodec(new ByteArrayInputStream(baos.toByteArray()), new ByteArrayOutputStream());
@@ -54,11 +53,11 @@ public final class ProtocolAndE2ETest {
         Frame f2 = reader.readFrame();
         assertTrue(f2 != null && "hello-mux".equals(f2.payloadAsText()), "DATA frame");
         Frame f3 = reader.readFrame();
-        assertTrue(f3 != null && f3.type() == FrameType.WINDOW_UPDATE && f3.payloadAsInt() == 16384, "WINDOW_UPDATE frame");
+        assertTrue(f3 != null && f3.type() == FrameType.WINDOW_UPDATE && f3.payloadAsInt() == 32768, "WINDOW_UPDATE frame");
         Frame f4 = reader.readFrame();
         assertTrue(f4 != null && f4.type() == FrameType.PING && f4.payloadAsLong() == 123456789L, "PING frame");
         assertTrue(reader.readFrame() == null, "EOF returns null");
-        System.out.println("[PASS] FrameCodec binary framing");
+        System.out.println("[PASS] FrameCodec buffered binary framing");
     }
 
     private static void testJwtAuth() {
@@ -82,8 +81,7 @@ public final class ProtocolAndE2ETest {
         System.out.println("[PASS] TokenBucketLimiter");
     }
 
-    private static void testEndToEndTunnelAndReplay() throws Exception {
-        // 1. Start local demo HTTP service
+    private static void testEndToEndTunnelAndConcurrency() throws Exception {
         HttpServer localApp = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         localApp.createContext("/", exchange -> {
             byte[] reqBody = exchange.getRequestBody().readAllBytes();
@@ -102,7 +100,6 @@ public final class ProtocolAndE2ETest {
         int httpPort = freePort();
         int httpsPort = freePort();
         int controlPort = freePort();
-        int inspectorPort = freePort();
 
         Path tempKeystore = Files.createTempFile("edge-test-", ".p12");
         Files.deleteIfExists(tempKeystore);
@@ -111,36 +108,44 @@ public final class ProtocolAndE2ETest {
         String jwt = auth.issueToken("e2e-agent", 300);
 
         try (EdgeServer edge = new EdgeServer(
-                httpPort, httpsPort, controlPort, "yourdomain.dev",
-                auth, new TokenBucketLimiter(200, 100), tempKeystore, "testpass");
+                httpPort, httpsPort, controlPort, "yourdomain.dev", "api-demo",
+                auth, new TokenBucketLimiter(500, 200), tempKeystore, "testpass");
              TunnelAgent agent = new TunnelAgent(
                      "127.0.0.1", controlPort, localPort, "api-demo",
-                     jwt, inspectorPort, Path.of("frontend/dist"), true)) {
+                     jwt, true)) {
 
             edge.start();
             agent.start();
 
-            // Wait for TLS 1.3 handshake + AUTH_OK
             long deadline = System.currentTimeMillis() + 10_000;
             while (!agent.isConnected() && System.currentTimeMillis() < deadline) {
                 Thread.sleep(50);
             }
             assertTrue(agent.isConnected(), "Agent connected to EdgeServer over TLS 1.3");
 
-            // 2. Fire 20 concurrent requests through the single multiplexed tunnel
             HttpClient client = HttpClient.newHttpClient();
+
+            // 1. Fire 50 concurrent GET & POST requests through the single multiplexed connection
             try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
                 List<Callable<Integer>> tasks = new ArrayList<>();
-                for (int i = 0; i < 20; i++) {
+                for (int i = 0; i < 50; i++) {
                     final int idx = i;
                     tasks.add(() -> {
-                        HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + httpPort + "/items/" + idx))
-                                .header("X-Tunnel-Subdomain", "api-demo")
-                                .GET()
-                                .build();
+                        HttpRequest req = (idx % 2 == 0)
+                                ? HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + httpPort + "/items/" + idx))
+                                        .header("X-Tunnel-Subdomain", "api-demo")
+                                        .GET()
+                                        .build()
+                                : HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + httpPort + "/post/" + idx))
+                                        .POST(HttpRequest.BodyPublishers.ofString("payload-" + idx))
+                                        .build(); // Uses default-subdomain fallback!
                         HttpResponse<String> res = client.send(req, HttpResponse.BodyHandlers.ofString());
                         assertTrue(res.statusCode() == 200, "Expected 200, got " + res.statusCode());
-                        assertTrue(res.body().contains("/items/" + idx), "Body mismatch: " + res.body());
+                        if (idx % 2 == 0) {
+                            assertTrue(res.body().contains("/items/" + idx), "GET body mismatch: " + res.body());
+                        } else {
+                            assertTrue(res.body().contains("payload-" + idx), "POST body mismatch: " + res.body());
+                        }
                         return res.statusCode();
                     });
                 }
@@ -150,25 +155,7 @@ public final class ProtocolAndE2ETest {
                 }
             }
 
-            // Wait briefly for TrafficTap to finalize all 20 entries
-            Thread.sleep(200);
-            List<TrafficStore.TrafficEntry> captured = agent.trafficStore().listRecent();
-            assertTrue(captured.size() == 20, "Expected 20 captured entries, got " + captured.size());
-
-            // 3. Test Modify & Replay via InspectorServer POST /api/replay
-            String replayPayload = "{\"method\":\"POST\",\"path\":\"/replay-test\","
-                    + "\"headers\":{\"Content-Type\":\"application/json\"},"
-                    + "\"body\":\"hello-replay\"}";
-            HttpRequest replayReq = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + inspectorPort + "/api/replay"))
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(replayPayload))
-                    .build();
-            HttpResponse<String> replayRes = client.send(replayReq, HttpResponse.BodyHandlers.ofString());
-            assertTrue(replayRes.statusCode() == 200, "Replay HTTP 200");
-            assertTrue(replayRes.body().contains("\"replayed\":true"), "Replay tagged replayed=true");
-            assertTrue(replayRes.body().contains("hello-replay"), "Replay echoed body");
-
-            System.out.println("[PASS] End-to-End TLS 1.3 Multiplexed Tunnel + 20 Concurrent Streams + Replay");
+            System.out.println("[PASS] End-to-End TLS 1.3 Multiplexed Tunnel + 50 Concurrent GET/POST Streams");
         } finally {
             localApp.stop(0);
             Files.deleteIfExists(tempKeystore);

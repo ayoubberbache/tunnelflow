@@ -1,10 +1,18 @@
 {
   "name": "tunnelflow",
   "version": "1.0.0",
-  "description": "Self-hosted reverse tunneling engine and live HTTP traffic inspector",
+  "description": "Self-hosted reverse tunneling engine and CLI URL forwarder built on Java 21 Virtual Threads and TLS 1.3",
   "type": "module",
+  "scripts": {
+    "postinstall": "node bin/build.mjs",
+    "build": "node bin/build.mjs",
+    "test": "node bin/tunnelflow.mjs test"
+  },
   "bin": {
     "tunnelflow": "./bin/tunnelflow.mjs",
     "tunnel": "./bin/tunnelflow.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
   }
 }

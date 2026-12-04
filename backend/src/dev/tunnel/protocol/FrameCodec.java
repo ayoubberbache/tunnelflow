@@ -1,5 +1,7 @@
 package dev.tunnel.protocol;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
@@ -9,16 +11,19 @@ import java.io.OutputStream;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Thread-safe binary encoder/decoder for the 9-byte header + payload frame format.
+ * Thread-safe buffered binary encoder/decoder for the 9-byte header + payload frame format.
+ * Uses 64 KiB buffers so headers and payloads coalesce cleanly into minimal socket writes.
  */
 public final class FrameCodec {
+    private static final int IO_BUFFER_SIZE = 64 * 1024;
+
     private final DataInputStream in;
     private final DataOutputStream out;
     private final ReentrantLock writeLock = new ReentrantLock();
 
     public FrameCodec(InputStream in, OutputStream out) {
-        this.in = new DataInputStream(in);
-        this.out = new DataOutputStream(out);
+        this.in = new DataInputStream(new BufferedInputStream(in, IO_BUFFER_SIZE));
+        this.out = new DataOutputStream(new BufferedOutputStream(out, IO_BUFFER_SIZE));
     }
 
     /**

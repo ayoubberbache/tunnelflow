@@ -3,6 +3,7 @@ package dev.tunnel.protocol;
 import java.io.Closeable;
 import java.io.IOException;
 import java.net.Socket;
+import java.net.SocketException;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -17,12 +18,12 @@ import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Multiplexed connection manager over a single persistent socket.
- * Supports bidirectional virtual streams with per-stream WINDOW_UPDATE flow control
- * and periodic PING/PONG RTT measurement.
+ * Supports bidirectional virtual streams on Java 21 Virtual Threads with
+ * 512 KiB per-stream WINDOW_UPDATE flow control and PING/PONG RTT tracking.
  */
 public final class MuxSession implements Closeable {
-    public static final int INITIAL_WINDOW_SIZE = 256 * 1024; // 256 KiB per stream
-    public static final int DATA_CHUNK_SIZE = 16 * 1024;      // 16 KiB max chunk
+    public static final int INITIAL_WINDOW_SIZE = 512 * 1024; // 512 KiB per stream
+    public static final int DATA_CHUNK_SIZE = 32 * 1024;      // 32 KiB max chunk
 
     @FunctionalInterface
     public interface StreamAcceptHandler {
@@ -39,47 +40,31 @@ public final class MuxSession implements Closeable {
     private final AtomicLong lastRttNanos = new AtomicLong(0);
     private final AtomicLong bytesIn = new AtomicLong(0);
     private final AtomicLong bytesOut = new AtomicLong(0);
+    private final AtomicLong totalStreams = new AtomicLong(0);
     private volatile Runnable onCloseCallback;
 
     public MuxSession(Socket socket, boolean isClient, StreamAcceptHandler acceptHandler) throws IOException {
         this.socket = socket;
+        try {
+            socket.setTcpNoDelay(true);
+            socket.setKeepAlive(true);
+        } catch (SocketException ignored) {
+        }
         this.codec = new FrameCodec(socket.getInputStream(), socket.getOutputStream());
         this.acceptHandler = acceptHandler;
         // Odd stream IDs for client-initiated, even for server-initiated (HTTP/2 convention)
         this.nextStreamId = new AtomicInteger(isClient ? 1 : 2);
     }
 
-    public FrameCodec codec() {
-        return codec;
-    }
+    public FrameCodec codec() { return codec; }
+    public void setOnClose(Runnable callback) { this.onCloseCallback = callback; }
+    public int activeStreamCount() { return streams.size(); }
+    public long totalStreamsOpened() { return totalStreams.get(); }
+    public double rttMillis() { return lastRttNanos.get() / 1_000_000.0; }
+    public long bytesIn() { return bytesIn.get(); }
+    public long bytesOut() { return bytesOut.get(); }
+    public boolean isClosed() { return closed.get(); }
 
-    public void setOnClose(Runnable callback) {
-        this.onCloseCallback = callback;
-    }
-
-    public int activeStreamCount() {
-        return streams.size();
-    }
-
-    public double rttMillis() {
-        return lastRttNanos.get() / 1_000_000.0;
-    }
-
-    public long bytesIn() {
-        return bytesIn.get();
-    }
-
-    public long bytesOut() {
-        return bytesOut.get();
-    }
-
-    public boolean isClosed() {
-        return closed.get();
-    }
-
-    /**
-     * Starts the frame read loop and heartbeat loop on virtual threads.
-     */
     public void start() {
         executor.submit(this::readLoop);
         executor.submit(this::heartbeatLoop);
@@ -90,6 +75,7 @@ public final class MuxSession implements Closeable {
             throw new IOException("MuxSession is closed");
         }
         int id = nextStreamId.getAndAdd(2);
+        totalStreams.incrementAndGet();
         MuxStream stream = new MuxStream(id);
         streams.put(id, stream);
         codec.writeFrame(new Frame(id, FrameType.OPEN, Frame.EMPTY_PAYLOAD));
@@ -106,7 +92,6 @@ public final class MuxSession implements Closeable {
                 dispatchFrame(frame);
             }
         } catch (IOException ignored) {
-            // Connection dropped or closed
         } finally {
             close();
         }
@@ -122,6 +107,7 @@ public final class MuxSession implements Closeable {
                 }
             }
             case OPEN -> {
+                totalStreams.incrementAndGet();
                 MuxStream stream = new MuxStream(frame.streamId());
                 streams.put(frame.streamId(), stream);
                 if (acceptHandler != null) {
@@ -148,7 +134,6 @@ public final class MuxSession implements Closeable {
                 }
             }
             default -> {
-                // AUTH frames are handled before MuxSession.start()
             }
         }
     }
@@ -162,7 +147,6 @@ public final class MuxSession implements Closeable {
                 }
             }
         } catch (InterruptedException | IOException ignored) {
-            // Session ended
         }
     }
 
@@ -236,20 +220,18 @@ public final class MuxSession implements Closeable {
             }
         }
 
-        /**
-         * Reads the next chunk of inbound data, returning null on stream EOF.
-         * Automatically sends WINDOW_UPDATE to replenish the peer's send window.
-         */
         public byte[] readChunk() throws IOException {
             try {
                 byte[] data = inboundQueue.take();
                 if (data == EOF_MARKER) {
-                    // Re-insert EOF marker in case readChunk is called again
                     inboundQueue.offer(EOF_MARKER);
                     return null;
                 }
-                if (!closed.get() && !localClosed.get()) {
-                    codec.writeFrame(Frame.windowUpdate(streamId, data.length));
+                if (!closed.get() && !localClosed.get() && !remoteClosed.get()) {
+                    try {
+                        codec.writeFrame(Frame.windowUpdate(streamId, data.length));
+                    } catch (IOException ignored) {
+                    }
                 }
                 return data;
             } catch (InterruptedException e) {
@@ -258,9 +240,6 @@ public final class MuxSession implements Closeable {
             }
         }
 
-        /**
-         * Writes bytes to the stream, respecting the peer's flow control window.
-         */
         public void write(byte[] data, int off, int len) throws IOException {
             int offset = off;
             int remaining = len;

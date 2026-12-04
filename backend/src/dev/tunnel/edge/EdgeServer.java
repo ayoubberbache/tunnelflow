@@ -18,6 +18,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -30,12 +31,16 @@ import java.util.concurrent.Executors;
  * Public Edge Relay Server:
  *  - Control Plane (default :7000, TLS 1.3): authenticates tunnel agents via JWT/API-key and holds persistent MuxSessions.
  *  - Public HTTP (:8080 or :80) & HTTPS (:8443 or :443, TLS 1.3): routes incoming traffic by TLS SNI or HTTP Host header
- *    (with X-Tunnel-Subdomain fallback for local testing) into virtual streams over the matching MuxSession.
+ *    (with X-Tunnel-Subdomain and --default-subdomain fallback) into virtual streams over the matching MuxSession.
  */
 public final class EdgeServer implements AutoCloseable {
+    private static final int IO_CHUNK = 32 * 1024;
+    private static final int MAX_HTTP_HEAD = 64 * 1024;
+
     private final int httpPort;
     private final int httpsPort;
     private final int controlPort;
+    private final String bindHost;
     private final String baseDomain;
     private final String defaultSubdomain;
     private final JwtAuth jwtAuth;
@@ -59,7 +64,7 @@ public final class EdgeServer implements AutoCloseable {
             Path keystorePath,
             String keystorePassword
     ) throws Exception {
-        this(httpPort, httpsPort, controlPort, baseDomain, null, jwtAuth, rateLimiter, keystorePath, keystorePassword);
+        this("0.0.0.0", httpPort, httpsPort, controlPort, baseDomain, null, jwtAuth, rateLimiter, keystorePath, keystorePassword);
     }
 
     public EdgeServer(
@@ -73,6 +78,22 @@ public final class EdgeServer implements AutoCloseable {
             Path keystorePath,
             String keystorePassword
     ) throws Exception {
+        this("0.0.0.0", httpPort, httpsPort, controlPort, baseDomain, defaultSubdomain, jwtAuth, rateLimiter, keystorePath, keystorePassword);
+    }
+
+    public EdgeServer(
+            String bindHost,
+            int httpPort,
+            int httpsPort,
+            int controlPort,
+            String baseDomain,
+            String defaultSubdomain,
+            JwtAuth jwtAuth,
+            TokenBucketLimiter rateLimiter,
+            Path keystorePath,
+            String keystorePassword
+    ) throws Exception {
+        this.bindHost = bindHost;
         this.httpPort = httpPort;
         this.httpsPort = httpsPort;
         this.controlPort = controlPort;
@@ -84,20 +105,24 @@ public final class EdgeServer implements AutoCloseable {
     }
 
     public void start() throws IOException {
-        httpServer = new ServerSocket(httpPort);
-        httpsServer = (SSLServerSocket) sslContext.getServerSocketFactory().createServerSocket(httpsPort);
-        httpsServer.setEnabledProtocols(new String[]{"TLSv1.3"});
+        InetAddress bindAddr = InetAddress.getByName(bindHost);
+        httpServer = new ServerSocket(httpPort, 512, bindAddr);
+        System.out.printf("[Edge] Public HTTP   listening on %s:%d%n", bindHost, httpServer.getLocalPort());
 
-        controlServer = (SSLServerSocket) sslContext.getServerSocketFactory().createServerSocket(controlPort);
+        if (httpsPort >= 0) {
+            httpsServer = (SSLServerSocket) sslContext.getServerSocketFactory().createServerSocket(httpsPort, 512, bindAddr);
+            httpsServer.setEnabledProtocols(new String[]{"TLSv1.3"});
+            System.out.printf("[Edge] Public HTTPS  listening on %s:%d (TLS 1.3)%n", bindHost, httpsServer.getLocalPort());
+            executor.submit(() -> acceptLoop(httpsServer, true));
+        }
+
+        controlServer = (SSLServerSocket) sslContext.getServerSocketFactory().createServerSocket(controlPort, 256, bindAddr);
         controlServer.setEnabledProtocols(new String[]{"TLSv1.3"});
-
-        System.out.printf("[Edge] Public HTTP  listening on :%d%n", httpPort);
-        System.out.printf("[Edge] Public HTTPS listening on :%d (TLS 1.3)%n", httpsPort);
-        System.out.printf("[Edge] Control Plane listening on :%d (TLS 1.3)%n", controlPort);
-        System.out.printf("[Edge] Routing domain: *.%s%n", baseDomain);
+        System.out.printf("[Edge] Control Plane listening on %s:%d (TLS 1.3)%n", bindHost, controlServer.getLocalPort());
+        System.out.printf("[Edge] Routing domain: *.%s%s%n", baseDomain,
+                defaultSubdomain != null ? " (default=" + defaultSubdomain + ")" : "");
 
         executor.submit(() -> acceptLoop(httpServer, false));
-        executor.submit(() -> acceptLoop(httpsServer, true));
         executor.submit(this::acceptControlLoop);
     }
 
@@ -121,6 +146,8 @@ public final class EdgeServer implements AutoCloseable {
         String subdomain = null;
         MuxSession session = null;
         try {
+            socket.setTcpNoDelay(true);
+            socket.setKeepAlive(true);
             if (socket instanceof SSLSocket ssl) {
                 ssl.startHandshake();
             }
@@ -193,6 +220,7 @@ public final class EdgeServer implements AutoCloseable {
 
     private void handlePublicConnection(Socket publicSocket, boolean isTls) {
         try (publicSocket) {
+            publicSocket.setTcpNoDelay(true);
             String sniHost = null;
             if (isTls && publicSocket instanceof SSLSocket ssl) {
                 ssl.startHandshake();
@@ -209,12 +237,12 @@ public final class EdgeServer implements AutoCloseable {
             InputStream pubIn = publicSocket.getInputStream();
             OutputStream pubOut = publicSocket.getOutputStream();
 
-            // Read initial HTTP request head to inspect Host / X-Tunnel-Subdomain headers
-            byte[] initialHead = readHttpHead(pubIn);
-            if (initialHead.length == 0) {
+            // Buffered read of initial HTTP request bytes (head + any trailing body bytes in first packet)
+            InitialRead initial = readUntilHttpHead(pubIn);
+            if (initial.raw.length == 0) {
                 return;
             }
-            String headText = new String(initialHead, StandardCharsets.ISO_8859_1);
+            String headText = new String(initial.raw, 0, initial.headLength, StandardCharsets.ISO_8859_1);
             String hostHeader = extractHeader(headText, "Host");
             String explicitSub = extractHeader(headText, "X-Tunnel-Subdomain");
 
@@ -224,7 +252,6 @@ public final class EdgeServer implements AutoCloseable {
                 return;
             }
 
-            // Token-bucket rate limit check per tunnel + remote IP
             String rateKey = subdomain + ":" + publicSocket.getInetAddress().getHostAddress();
             if (!rateLimiter.tryConsume(rateKey)) {
                 sendError(pubOut, 429, "Too Many Requests", "Rate limit exceeded for tunnel '" + subdomain + "'.");
@@ -237,13 +264,11 @@ public final class EdgeServer implements AutoCloseable {
                 return;
             }
 
-            // Open a virtual stream over the persistent multiplexed connection
             try (MuxSession.MuxStream stream = session.openStream()) {
-                stream.write(initialHead, 0, initialHead.length);
+                stream.write(initial.raw, 0, initial.raw.length);
 
-                // Pump public -> tunnel and tunnel -> public concurrently on virtual threads
                 var upFuture = executor.submit(() -> {
-                    byte[] buf = new byte[16 * 1024];
+                    byte[] buf = new byte[IO_CHUNK];
                     try {
                         int n;
                         while ((n = pubIn.read(buf)) != -1) {
@@ -264,8 +289,7 @@ public final class EdgeServer implements AutoCloseable {
                     upFuture.cancel(true);
                 }
             }
-        } catch (Exception e) {
-            // Connection closed or reset
+        } catch (Exception ignored) {
         }
     }
 
@@ -274,39 +298,51 @@ public final class EdgeServer implements AutoCloseable {
             return explicitSub.trim().toLowerCase();
         }
         String candidate = (hostHeader != null && !hostHeader.isBlank()) ? hostHeader : sniHost;
-        if (candidate == null || candidate.isBlank()) {
-            return null;
-        }
-        int colon = candidate.indexOf(':');
-        String host = (colon >= 0 ? candidate.substring(0, colon) : candidate).trim().toLowerCase();
-        String suffix = "." + baseDomain.toLowerCase();
-        if (host.endsWith(suffix)) {
-            return host.substring(0, host.length() - suffix.length());
-        }
-        // Also support <sub >.localhost for local dev
-        if (host.endsWith(".localhost")) {
-            return host.substring(0, host.length() - ".localhost".length());
+        if (candidate != null && !candidate.isBlank()) {
+            int colon = candidate.indexOf(':');
+            String host = (colon >= 0 ? candidate.substring(0, colon) : candidate).trim().toLowerCase();
+            String suffix = "." + baseDomain.toLowerCase();
+            if (host.endsWith(suffix)) {
+                return host.substring(0, host.length() - suffix.length());
+            }
+            if (host.endsWith(".localhost")) {
+                return host.substring(0, host.length() - ".localhost".length());
+            }
         }
         return defaultSubdomain;
     }
 
-    private static byte[] readHttpHead(InputStream in) throws IOException {
-        ByteArrayOutputStream buf = new ByteArrayOutputStream(1024);
-        int prev3 = -1, prev2 = -1, prev1 = -1;
-        int b;
-        while (buf.size() < 64 * 1024 && (b = in.read()) != -1) {
-            buf.write(b);
-            if (prev3 == '\r' && prev2 == '\n' && prev1 == '\r' && b == '\n') {
-                break;
+    private record InitialRead(byte[] raw, int headLength) {}
+
+    private static InitialRead readUntilHttpHead(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(2048);
+        byte[] buf = new byte[8192];
+        while (out.size() < MAX_HTTP_HEAD) {
+            int n = in.read(buf);
+            if (n == -1) break;
+            out.write(buf, 0, n);
+            byte[] current = out.toByteArray();
+            int headEnd = findHeaderEnd(current);
+            if (headEnd > 0) {
+                return new InitialRead(current, headEnd);
             }
-            if (prev1 == '\n' && b == '\n') {
-                break;
-            }
-            prev3 = prev2;
-            prev2 = prev1;
-            prev1 = b;
         }
-        return buf.toByteArray();
+        byte[] all = out.toByteArray();
+        return new InitialRead(all, all.length);
+    }
+
+    private static int findHeaderEnd(byte[] raw) {
+        for (int i = 0; i <= raw.length - 4; i++) {
+            if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+                return i + 4;
+            }
+        }
+        for (int i = 0; i <= raw.length - 2; i++) {
+            if (raw[i] == '\n' && raw[i + 1] == '\n') {
+                return i + 2;
+            }
+        }
+        return -1;
     }
 
     private static String extractHeader(String httpHead, String headerName) {
@@ -343,6 +379,7 @@ public final class EdgeServer implements AutoCloseable {
     }
 
     public static void main(String[] args) throws Exception {
+        String bindHost = strArg(args, "--bind", envStr("EDGE_BIND", "0.0.0.0"));
         int httpPort = intArg(args, "--http-port", envInt("EDGE_HTTP_PORT", 8080));
         int httpsPort = intArg(args, "--https-port", envInt("EDGE_HTTPS_PORT", 8443));
         int controlPort = intArg(args, "--control-port", envInt("EDGE_CONTROL_PORT", 7000));
@@ -350,15 +387,15 @@ public final class EdgeServer implements AutoCloseable {
         String defaultSub = strArg(args, "--default-subdomain", envStr("EDGE_DEFAULT_SUBDOMAIN", null));
         String jwtSecret = strArg(args, "--jwt-secret", envStr("TUNNEL_JWT_SECRET", "dev-super-secret-change-in-prod"));
         String apiKey = strArg(args, "--api-key", envStr("TUNNEL_API_KEY", "dev-api-key-123"));
-        double rateCapacity = Double.parseDouble(strArg(args, "--rate-burst", "100"));
-        double ratePerSec = Double.parseDouble(strArg(args, "--rate-rps", "50"));
-        Path keystore = Path.of(strArg(args, "--keystore", "certs/edge-keystore.p12"));
-        String keystorePwd = strArg(args, "--keystore-pass", "tunnel-dev-keystore");
+        double rateCapacity = Double.parseDouble(strArg(args, "--rate-burst", envStr("EDGE_RATE_BURST", "100")));
+        double ratePerSec = Double.parseDouble(strArg(args, "--rate-rps", envStr("EDGE_RATE_RPS", "50")));
+        Path keystore = Path.of(strArg(args, "--keystore", envStr("EDGE_KEYSTORE", "certs/edge-keystore.p12")));
+        String keystorePwd = strArg(args, "--keystore-pass", envStr("EDGE_KEYSTORE_PASS", "tunnel-dev-keystore"));
 
         JwtAuth auth = new JwtAuth(jwtSecret, Set.of(apiKey));
         TokenBucketLimiter limiter = new TokenBucketLimiter(rateCapacity, ratePerSec);
 
-        EdgeServer server = new EdgeServer(httpPort, httpsPort, controlPort, domain, defaultSub, auth, limiter, keystore, keystorePwd);
+        EdgeServer server = new EdgeServer(bindHost, httpPort, httpsPort, controlPort, domain, defaultSub, auth, limiter, keystore, keystorePwd);
         server.start();
 
         Runtime.getRuntime().addShutdownHook(new Thread(server::close));

@@ -1,11 +1,16 @@
 package dev.tunnel.security;
 
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Thread-safe Token-Bucket rate limiter keyed by tunnel subdomain or client IP.
+ * Automatically evicts idle buckets when the table grows large.
  */
 public final class TokenBucketLimiter {
+    private static final int EVICT_THRESHOLD = 10_000;
+    private static final long STALE_NANOS = TimeUnit.MINUTES.toNanos(10);
+
     private static final class Bucket {
         double tokens;
         long lastRefillNanos;
@@ -29,6 +34,10 @@ public final class TokenBucketLimiter {
     }
 
     public boolean tryConsume(String key) {
+        if (buckets.size() > EVICT_THRESHOLD) {
+            long cutoff = System.nanoTime() - STALE_NANOS;
+            buckets.entrySet().removeIf(e -> e.getValue().lastRefillNanos < cutoff);
+        }
         Bucket bucket = buckets.computeIfAbsent(key, k -> new Bucket(capacity));
         synchronized (bucket) {
             long now = System.nanoTime();
